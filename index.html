@@ -22,7 +22,12 @@ iframe{width:100%;height:80px;border:0;margin-top:10px}
 .row{display:flex;gap:10px}
 .no{color:var(--no)}.yes{color:var(--yes)}
 small{opacity:.8;word-break:break-all}
-.glit{position:fixed;top:-12px;z-index:-1;pointer-events:none;border-radius:2px;box-shadow:0 0 6px #fff;animation:fall linear infinite}
+.chip{width:auto;margin:3px;padding:8px 13px;border-radius:99px}
+.chip[aria-pressed=true],.on{background:#8fe0b8;border-color:#123c3a}
+.glit{position:fixed;top:-20px;z-index:-1;pointer-events:none;filter:drop-shadow(0 0 4px #fff) drop-shadow(0 0 9px #ffd84d)}
+.glit b{display:block;width:100%;height:100%;clip-path:polygon(50% 0,62% 38%,100% 50%,62% 62%,50% 100%,38% 62%,0 50%,38% 38%);animation:twinkle .9s ease-in-out infinite alternate}
+.glit{animation:fall linear infinite}
+@keyframes twinkle{from{opacity:.35;transform:scale(.6)}to{opacity:1;transform:scale(1.25)}}
 @keyframes fall{to{transform:translateY(110vh) rotate(720deg)}}
 @media (prefers-reduced-motion:reduce){.glit{display:none}}
 [hidden]{display:none}
@@ -40,7 +45,14 @@ small{opacity:.8;word-break:break-all}
 <section id="pick" hidden>
 <p>Quelle playlist veux-tu enrichir ?</p>
 <select id="lists"></select>
+<div class="row"><button id="tabA" class="on">Ma playlist</button><button id="tabW">Par mots</button></div>
 <button class="go" id="start">Analyser la playlist</button>
+<div id="words" hidden>
+<div id="chips"></div>
+<input id="free" placeholder="Ou écris tes mots (ex. plage, soul)">
+<button class="go" id="startW">Chercher avec ces mots</button>
+<small>Les titres aimés iront dans la playlist choisie.</small>
+</div>
 <button id="out">Se déconnecter</button>
 </section>
 <section id="swipe" hidden>
@@ -48,7 +60,7 @@ small{opacity:.8;word-break:break-all}
 <div id="player"></div>
 <button id="pause">⏯ Pause / lecture</button>
 <div class="row"><button class="no" id="nope">✕ Passer</button><button class="yes" id="like">♥ Ajouter</button></div>
-<button id="back">Changer de playlist</button>
+<button id="back">Retour au menu</button>
 <button id="unblock">Réautoriser les artistes passés</button>
 </section>
 <p id="msg" role="status"></p>
@@ -157,9 +169,17 @@ async function analyse(){
     }
     let all=[...found.values()], fresh=all.filter(c=>!c.t.artists.some(a=>heard.has(a.name.toLowerCase())));
     if(fresh.length<10) fresh=all;
+    queue=mix(fresh,era);
+    if(!queue.length) return say('Rien de nouveau trouvé, réessaie ou change de playlist.');
+    say(''); show('swipe'); next();
+  }catch(e){say(e.message);}
+  finally{$('start').disabled=false;}
+}
+function mix(fresh,era){
+  let queue;
     const used=new Set(), groups={};
     fresh.map(c=>({t:c.t,seed:shuffle([...c.seeds])[0],
-        r:c.seeds.size*3+c.hits.size-Math.min(Math.abs(year(c.t)-era)/8,3)+Math.random()*3}))
+        r:c.seeds.size*3+c.hits.size-(era?Math.min(Math.abs(year(c.t)-era)/8,3):0)+Math.random()*3}))
       .sort((a,b)=>b.r-a.r)
       .forEach(c=>{
         const names=c.t.artists.map(a=>a.name.toLowerCase());
@@ -174,20 +194,62 @@ async function analyse(){
       if(round.length>1&&round[0]===last) round.push(round.shift());
       round.forEach(k=>{queue.push(groups[k].shift());last=k;});
     }
-    if(!queue.length) return say('Rien de nouveau trouvé, réessaie ou change de playlist.');
+  return queue;
+}
+const MOODS={'Émotion':['bonne humeur','tristesse','amour','nostalgie','colère','calme'],
+  'Situation':['soirée','sport','révisions','route','dodo','été'],
+  'Style':['pop','rap français','rock','électro','r&b','jazz']};
+const picked=new Set();
+for(const [title,list] of Object.entries(MOODS)){
+  const h=document.createElement('p'); h.textContent=title; $('chips').append(h);
+  for(const w of list){
+    const b=document.createElement('button'); b.className='chip'; b.textContent=w; b.setAttribute('aria-pressed','false');
+    b.onclick=()=>{picked.has(w)?picked.delete(w):picked.add(w);b.setAttribute('aria-pressed',picked.has(w));};
+    $('chips').append(b);
+  }
+}
+async function byWords(){
+  playlist=$('lists').value; if(!playlist) return say('Crée d’abord une playlist dans Spotify.');
+  const terms=[...new Set([...picked,...$('free').value.split(',').map(w=>w.trim()).filter(Boolean)])].slice(0,6);
+  if(!terms.length) return say('Choisis au moins un mot.');
+  $('startW').disabled=true; say('Je regarde ce que tu as déjà écouté…');
+  try{
+    const {known,heard}=await listened();
+    const blocked=new Set(load('blocked')), seen=new Set([...load('skipped'),...load('seen')]), found=new Map(), read=new Set([playlist]);
+    for(const w of terms){
+      say(`Recherche : ${w}…`);
+      const r=await api('/search?type=playlist&limit=10&q='+encodeURIComponent(w));
+      for(const l of shuffle(r.playlists.items.filter(l=>l&&!read.has(l.id))).slice(0,terms.length>3?4:6)){
+        read.add(l.id);
+        try{(await tracksOf(l.id,100)).forEach(t=>{
+          if(!t.album||known.has(key(t))||seen.has(t.id)||blocked.has(artist(t))) return;
+          const c=found.get(key(t))||{t,seeds:new Set(),hits:new Set()};
+          c.seeds.add(w); c.hits.add(l.id); found.set(key(t),c);
+        });}catch(e){}
+      }
+    }
+    const all=[...found.values()];
+    let fresh=all.filter(c=>!c.t.artists.some(a=>heard.has(a.name.toLowerCase())));
+    if(fresh.length<10) fresh=all;
+    queue=mix(fresh,0);
+    if(!queue.length) return say('Rien de nouveau trouvé, essaie d’autres mots.');
     say(''); show('swipe'); next();
   }catch(e){say(e.message);}
-  finally{$('start').disabled=false;}
+  finally{$('startW').disabled=false;}
 }
+const tab=w=>{$('words').hidden=!w;$('start').hidden=w;$('tabW').classList.toggle('on',w);$('tabA').classList.toggle('on',!w);say('');};
+$('tabA').onclick=()=>tab(false);
+$('tabW').onclick=()=>tab(true);
+$('startW').onclick=()=>{unlock();byWords();};
 function next(){
   current=queue.shift();
   $('card').style.transform='';
-  if(!current){stop();show('pick');return say('C’est tout pour cette fois. Relance l’analyse pour en avoir d’autres.');}
+  if(!current){stop();show('pick');return say('C’est tout pour cette fois. Relance une recherche pour en avoir d’autres.');}
   const t=current.t;
   $('art').src=t.album.images[0]?.url||'';
   $('name').textContent=t.name;
   $('who').textContent=t.artists.map(a=>a.name).join(', ');
-  $('why').textContent='Trouvé autour de '+current.seed;
+  $('why').textContent='Trouvé avec : '+current.seed;
   S.seen=JSON.stringify([...load('seen'),t.id].slice(-3000));
   play(t);
 }
@@ -240,11 +302,13 @@ card.onpointerdown=e=>{x0=e.clientX;dx=0;card.setPointerCapture(e.pointerId);};
 card.onpointermove=e=>{if(x0===null)return;dx=e.clientX-x0;card.style.transform=`translateX(${dx}px) rotate(${dx/20}deg)`;};
 card.onpointerup=()=>{x0=null;Math.abs(dx)>90?choose(dx>0):card.style.transform='';};
 card.onpointercancel=()=>{x0=null;card.style.transform='';};
-for(let i=0;i<45;i++){
-  const g=document.createElement('i'), size=4+Math.random()*6, time=5+Math.random()*7;
+for(let i=0;i<55;i++){
+  const g=document.createElement('i'), size=9+Math.random()*12, time=5+Math.random()*7;
   g.className='glit';
-  g.style.cssText=`left:${Math.random()*100}vw;width:${size}px;height:${size}px;background:${['#fff','#ffe58a','#d9fff4'][i%3]};animation-duration:${time}s;animation-delay:-${Math.random()*time}s`;
-  document.body.appendChild(g);
+  g.style.cssText=`left:${Math.random()*100}vw;width:${size}px;height:${size}px;animation-duration:${time}s;animation-delay:-${Math.random()*time}s`;
+  const star=document.createElement('b');
+  star.style.cssText=`background:${['#fff','#ffc921','#fff','#ff9ed8'][i%4]};animation-delay:-${Math.random()}s`;
+  g.appendChild(star); document.body.appendChild(g);
 }
 $('login').onclick=login;
 $('start').onclick=()=>{unlock();analyse();};
