@@ -22,6 +22,9 @@ iframe{width:100%;height:80px;border:0;margin-top:10px}
 .row{display:flex;gap:10px}
 .no{color:var(--no)}.yes{color:var(--yes)}
 small{opacity:.8;word-break:break-all}
+.glit{position:fixed;top:-12px;z-index:-1;pointer-events:none;border-radius:2px;box-shadow:0 0 6px #fff;animation:fall linear infinite}
+@keyframes fall{to{transform:translateY(110vh) rotate(720deg)}}
+@media (prefers-reduced-motion:reduce){.glit{display:none}}
 [hidden]{display:none}
 </style>
 </head>
@@ -154,11 +157,23 @@ async function analyse(){
     }
     let all=[...found.values()], fresh=all.filter(c=>!c.t.artists.some(a=>heard.has(a.name.toLowerCase())));
     if(fresh.length<10) fresh=all;
-    const per={};
-    queue=fresh.map(c=>({t:c.t,seed:[...c.seeds][0],
-        r:c.seeds.size*3+c.hits.size-Math.min(Math.abs(year(c.t)-era)/8,3)+Math.random()}))
+    const used=new Set(), groups={};
+    fresh.map(c=>({t:c.t,seed:shuffle([...c.seeds])[0],
+        r:c.seeds.size*3+c.hits.size-Math.min(Math.abs(year(c.t)-era)/8,3)+Math.random()*3}))
       .sort((a,b)=>b.r-a.r)
-      .filter(c=>(per[artist(c.t)]=(per[artist(c.t)]||0)+1)<=1).slice(0,60);
+      .forEach(c=>{
+        const names=c.t.artists.map(a=>a.name.toLowerCase());
+        if(names.some(a=>used.has(a))) return;
+        names.forEach(a=>used.add(a)); (groups[c.seed]=groups[c.seed]||[]).push(c);
+      });
+    queue=[]; let last='';
+    while(queue.length<60){
+      const left=Object.keys(groups).filter(k=>groups[k].length);
+      if(!left.length) break;
+      const round=shuffle(left);
+      if(round.length>1&&round[0]===last) round.push(round.shift());
+      round.forEach(k=>{queue.push(groups[k].shift());last=k;});
+    }
     if(!queue.length) return say('Rien de nouveau trouvé, réessaie ou change de playlist.');
     say(''); show('swipe'); next();
   }catch(e){say(e.message);}
@@ -176,7 +191,7 @@ function next(){
   S.seen=JSON.stringify([...load('seen'),t.id].slice(-3000));
   play(t);
 }
-let sdk=null, device=null;
+let sdk=null, device=null, end=0, timer=null;
 function embed(t){
   const f=document.createElement('iframe');
   f.src='https://open.spotify.com/embed/track/'+t.id; f.allow='autoplay; encrypted-media'; f.title='Écouter';
@@ -185,7 +200,9 @@ function embed(t){
 async function play(t){
   if(!device) return embed(t);
   $('player').replaceChildren(); $('pause').hidden=false;
-  try{await api('/me/player/play?device_id='+device,{method:'PUT',body:JSON.stringify({uris:[t.uri]})});}
+  const start=Math.round(Math.max(0,Math.min(t.duration_ms*.35,t.duration_ms-30000)));
+  clearTimeout(timer); end=start+30000;
+  try{await api('/me/player/play?device_id='+device,{method:'PUT',body:JSON.stringify({uris:[t.uri],position_ms:start})});}
   catch(e){embed(t);}
 }
 const unlock=()=>{sdk&&sdk.activateElement();};
@@ -197,11 +214,15 @@ window.onSpotifyWebPlaybackSDKReady=()=>{
   }});
   sdk.addListener('ready',d=>device=d.device_id);
   sdk.addListener('not_ready',()=>device=null);
+  sdk.addListener('player_state_changed',st=>{
+    clearTimeout(timer);
+    if(st&&!st.paused&&st.position<end) timer=setTimeout(()=>sdk.pause(),end-st.position);
+  });
   sdk.addListener('autoplay_failed',()=>say('Touche « Pause / lecture » pour lancer le son.'));
   ['initialization_error','authentication_error','account_error'].forEach(n=>sdk.addListener(n,()=>{device=null;}));
   sdk.connect();
 };
-const stop=()=>{sdk&&sdk.pause();};
+const stop=()=>{clearTimeout(timer);sdk&&sdk.pause();};
 async function choose(yes){
   if(!current||busy) return; busy=true; unlock();
   try{
@@ -219,6 +240,12 @@ card.onpointerdown=e=>{x0=e.clientX;dx=0;card.setPointerCapture(e.pointerId);};
 card.onpointermove=e=>{if(x0===null)return;dx=e.clientX-x0;card.style.transform=`translateX(${dx}px) rotate(${dx/20}deg)`;};
 card.onpointerup=()=>{x0=null;Math.abs(dx)>90?choose(dx>0):card.style.transform='';};
 card.onpointercancel=()=>{x0=null;card.style.transform='';};
+for(let i=0;i<45;i++){
+  const g=document.createElement('i'), size=4+Math.random()*6, time=5+Math.random()*7;
+  g.className='glit';
+  g.style.cssText=`left:${Math.random()*100}vw;width:${size}px;height:${size}px;background:${['#fff','#ffe58a','#d9fff4'][i%3]};animation-duration:${time}s;animation-delay:-${Math.random()*time}s`;
+  document.body.appendChild(g);
+}
 $('login').onclick=login;
 $('start').onclick=()=>{unlock();analyse();};
 $('pause').onclick=()=>{unlock();sdk&&sdk.togglePlay();};
