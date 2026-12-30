@@ -101,7 +101,7 @@ const artist=t=>t.artists[0].name.toLowerCase();
 const year=t=>+(t.album?.release_date||'').slice(0,4)||0;
 const shuffle=a=>a.sort(()=>Math.random()-.5);
 
-async function history(){
+async function listened(){
   const known=new Set(), heard=new Set();
   const add=t=>{if(t&&t.artists){known.add(key(t));heard.add(artist(t));}};
   const tryIt=async f=>{try{await f();}catch(e){}};
@@ -122,7 +122,7 @@ async function analyse(){
     const mine=await tracksOf(playlist,1000);
     if(!mine.length) return say('Cette playlist est vide, ajoute quelques titres.');
     say('Je regarde ce que tu as déjà écouté…');
-    const {known,heard}=await history();
+    const {known,heard}=await listened();
     const weight={}, years=[];
     mine.forEach(t=>{
       known.add(key(t)); heard.add(artist(t)); if(year(t)) years.push(year(t));
