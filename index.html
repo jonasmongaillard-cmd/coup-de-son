@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Coup de son</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#27123a;--card:#3b1d55;--txt:#fff1f8;--yes:#ff5d8f;--no:#8fb8ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:16px "Bricolage Grotesque",system-ui,sans-serif;padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom)}
+main{max-width:380px;margin:auto;padding:16px 0}
+h1{font-size:2.4rem;font-weight:800;margin:0 0 12px}
+input,select,button{font:inherit;width:100%;padding:13px;border-radius:12px;border:2px solid var(--card);background:var(--card);color:var(--txt);margin:6px 0}
+button{font-weight:600;cursor:pointer}
+.go{background:var(--yes);border-color:var(--yes);color:#27123a}
+#card{background:var(--card);border-radius:22px;padding:12px;touch-action:none;user-select:none;cursor:grab}
+#card img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:14px;pointer-events:none}
+#card h2{margin:8px 0 0;font-size:1.35rem}
+#card p{margin:4px 0}
+iframe{width:100%;height:80px;border:0;margin-top:10px}
+.row{display:flex;gap:10px}
+.no{color:var(--no)}.yes{color:var(--yes)}
+small{opacity:.8;word-break:break-all}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>Coup de son</h1>
+<section id="setup" hidden>
+<p>Colle le Client ID de ton appli Spotify.</p>
+<input id="cid" placeholder="Client ID" autocomplete="off">
+<button class="go" id="login">Connecter Spotify</button>
+<small>Redirect URI à ajouter dans Spotify : <b id="uri"></b></small>
+</section>
+<section id="pick" hidden>
+<p>Quelle playlist veux-tu enrichir ?</p>
+<select id="lists"></select>
+<button class="go" id="start">Analyser la playlist</button>
+<button id="out">Se déconnecter</button>
+</section>
+<section id="swipe" hidden>
+<div id="card"><img id="art" alt=""><h2 id="name"></h2><p id="who"></p><small id="why"></small></div>
+<div id="player"></div>
+<div class="row"><button class="no" id="nope">✕ Passer</button><button class="yes" id="like">♥ Ajouter</button></div>
+<button id="back">Changer de playlist</button>
+</section>
+<p id="msg" role="status"></p>
+</main>
+<script>
+const $=id=>document.getElementById(id), S=localStorage;
+const REDIRECT=location.origin+location.pathname;
+let queue=[], current=null, playlist=null, busy=false;
+const say=t=>$('msg').textContent=t;
+const show=id=>['setup','pick','swipe'].forEach(s=>$(s).hidden=s!==id);
+const b64=a=>btoa(String.fromCharCode(...new Uint8Array(a))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
+
+async function login(){
+  const id=$('cid').value.trim(); if(!id) return say('Il manque le Client ID.');
+  const verifier=b64(crypto.getRandomValues(new Uint8Array(48)));
+  S.cid=id; S.verifier=verifier;
+  const challenge=b64(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(verifier)));
+  location.href='https://accounts.spotify.com/authorize?'+new URLSearchParams({
+    client_id:id,response_type:'code',redirect_uri:REDIRECT,code_challenge_method:'S256',code_challenge:challenge,
+    scope:'playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public'});
+}
+async function token(params){
+  const r=await fetch('https://accounts.spotify.com/api/token',{method:'POST',body:new URLSearchParams({client_id:S.cid,...params})});
+  const j=await r.json();
+  if(!r.ok){S.removeItem('access');S.removeItem('refresh');throw Error('Connexion expirée, recharge la page.');}
+  S.access=j.access_token; if(j.refresh_token) S.refresh=j.refresh_token;
+}
+async function api(path,opt={},retry=true){
+  const r=await fetch('https://api.spotify.com/v1'+path,{...opt,headers:{Authorization:'Bearer '+S.access,'Content-Type':'application/json'}});
+  if(r.status===401&&retry){await token({grant_type:'refresh_token',refresh_token:S.refresh});return api(path,opt,false);}
+  if(r.status===429&&retry){await new Promise(f=>setTimeout(f,(+r.headers.get('Retry-After')||3)*1000));return api(path,opt,false);}
+  if(!r.ok) throw Error('Spotify a refusé la demande (erreur '+r.status+').');
+  return r.status===204?null:r.json();
+}
+async function tracksOf(id,max){
+  const out=[];
+  for(let o=0;o<max;o+=50){
+    const p=await api(`/playlists/${id}/items?limit=50&offset=${o}`);
+    p.items.forEach(x=>{const t=x.item||x.track; if(t&&t.id&&t.type==='track') out.push(t);});
+    if(!p.next) break;
+  }
+  return out;
+}
+async function loadLists(){
+  const me=await api('/me'), p=await api('/me/playlists?limit=50');
+  $('lists').replaceChildren(...p.items.filter(l=>l&&(l.owner.id===me.id||l.collaborative)).map(l=>new Option(l.name,l.id)));
+  show('pick');
+}
+const key=t=>(t.name+'|'+t.artists[0].name).toLowerCase();
+
+async function analyse(){
+  playlist=$('lists').value; if(!playlist) return say('Crée d’abord une playlist dans Spotify.');
+  $('start').disabled=true; say('Analyse de ta playlist…');
+  try{
+    const mine=await tracksOf(playlist,1000);
+    if(!mine.length) return say('Cette playlist est vide, ajoute quelques titres.');
+    const known=new Set(mine.map(key)), count={};
+    mine.forEach(t=>{const a=t.artists[0].name;count[a]=(count[a]||0)+1;});
+    const seeds=Object.keys(count).sort((a,b)=>count[b]-count[a]).slice(0,5);
+    const skipped=new Set(JSON.parse(S.skipped||'[]')), found=new Map();
+    const add=(t,seed,pts)=>{
+      if(!t.id||known.has(key(t))||skipped.has(t.id)) return;
+      const c=found.get(t.id)||{t,seed,score:0};
+      c.score+=count[t.artists[0].name]?pts*.3:pts; found.set(t.id,c);
+    };
+    for(const seed of seeds){
+      say(`Je cherche autour de ${seed}…`);
+      const s=await api('/search?type=playlist&limit=10&q='+encodeURIComponent(seed));
+      for(const l of s.playlists.items.filter(l=>l&&l.id!==playlist).slice(0,4)){
+        try{(await tracksOf(l.id,50)).forEach(t=>add(t,seed,1));}catch(e){}
+      }
+      const s2=await api('/search?type=track&limit=10&q='+encodeURIComponent(`artist:"${seed}"`));
+      s2.tracks.items.forEach(t=>add(t,seed,.5));
+    }
+    const per={};
+    queue=[...found.values()].map(c=>({...c,r:c.score+Math.random()})).sort((a,b)=>b.r-a.r)
+      .filter(c=>{const a=c.t.artists[0].name;return (per[a]=(per[a]||0)+1)<=2;}).slice(0,60);
+    say(''); show('swipe'); next();
+  }catch(e){say(e.message);}
+  finally{$('start').disabled=false;}
+}
+function next(){
+  current=queue.shift();
+  $('card').style.transform='';
+  if(!current){show('pick');return say('C’est tout pour cette fois. Relance l’analyse pour en avoir d’autres.');}
+  const t=current.t;
+  $('art').src=t.album.images[0]?.url||'';
+  $('name').textContent=t.name;
+  $('who').textContent=t.artists.map(a=>a.name).join(', ');
+  $('why').textContent='Trouvé autour de '+current.seed;
+  const f=document.createElement('iframe');
+  f.src='https://open.spotify.com/embed/track/'+t.id; f.allow='autoplay; encrypted-media'; f.title='Écouter';
+  $('player').replaceChildren(f);
+}
+async function choose(yes){
+  if(!current||busy) return; busy=true;
+  try{
+    if(yes){await api(`/playlists/${playlist}/items`,{method:'POST',body:JSON.stringify({uris:[current.t.uri]})});say('Ajouté à ta playlist ♥');}
+    else{S.skipped=JSON.stringify([...JSON.parse(S.skipped||'[]'),current.t.id].slice(-2000));say('');}
+    next();
+  }catch(e){say(e.message);$('card').style.transform='';}
+  busy=false;
+}
+let x0=null, dx=0;
+const card=$('card');
+card.onpointerdown=e=>{x0=e.clientX;dx=0;card.setPointerCapture(e.pointerId);};
+card.onpointermove=e=>{if(x0===null)return;dx=e.clientX-x0;card.style.transform=`translateX(${dx}px) rotate(${dx/20}deg)`;};
+card.onpointerup=()=>{x0=null;Math.abs(dx)>90?choose(dx>0):card.style.transform='';};
+card.onpointercancel=()=>{x0=null;card.style.transform='';};
+$('login').onclick=login;
+$('start').onclick=analyse;
+$('like').onclick=()=>choose(true);
+$('nope').onclick=()=>choose(false);
+$('back').onclick=()=>{say('');show('pick');};
+$('out').onclick=()=>{S.removeItem('access');S.removeItem('refresh');show('setup');};
+
+(async()=>{
+  $('uri').textContent=REDIRECT; $('cid').value=S.cid||'';
+  try{
+    const code=new URLSearchParams(location.search).get('code');
+    if(code){history.replaceState(null,'',REDIRECT);await token({grant_type:'authorization_code',code,redirect_uri:REDIRECT,code_verifier:S.verifier});}
+    if(S.access) await loadLists(); else show('setup');
+  }catch(e){show('setup');say(e.message);}
+})();
+</script>
+</body>
+</html>
